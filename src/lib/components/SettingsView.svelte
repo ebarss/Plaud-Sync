@@ -91,8 +91,16 @@
     },
   ] as const;
 
+  // This preview is cosmetic only (it doesn't save or touch anything), so it
+  // doesn't need a fresh Tauri IPC round-trip on every keystroke. Debounce it:
+  // $state.snapshot(settings) still reads every field synchronously (so the
+  // effect keeps depending on the whole settings object, same as before), but
+  // the actual invoke() is delayed and the pending one is cancelled on the
+  // next change via the effect's cleanup callback.
   $effect(() => {
-    void refreshExample(settings);
+    const current = $state.snapshot(settings);
+    const timer = setTimeout(() => void refreshExample(current), 200);
+    return () => clearTimeout(timer);
   });
 
   async function load() {
