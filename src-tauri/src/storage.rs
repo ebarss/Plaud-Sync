@@ -13,11 +13,23 @@ const REFRESH_TOKEN_ACCOUNT: &str = "plaud-refresh-token";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    // Every field below has a `#[serde(default = ...)]` so that a settings
+    // blob from an older/newer app version — or one missing a field for any
+    // other reason — still deserializes with a sane fallback instead of
+    // failing to parse. A parse failure here previously took down the *whole*
+    // `StoredConfig` (see `Storage::load`), silently wiping credentials and
+    // tokens along with settings.
+    #[serde(default = "default_download_dir")]
     pub download_dir: String,
+    #[serde(default = "default_folder_structure")]
     pub folder_structure: String,
+    #[serde(default = "default_custom_prefix")]
     pub custom_prefix: String,
+    #[serde(default = "default_filename_style")]
     pub filename_style: String,
+    #[serde(default = "default_create_info_txt")]
     pub create_info_txt: bool,
+    #[serde(default = "default_download_transcript")]
     pub download_transcript: bool,
     #[serde(default)]
     pub auto_sync: bool,
@@ -31,6 +43,26 @@ pub struct AppSettings {
     pub local_transcription: bool,
     #[serde(default = "default_auto_transcribe")]
     pub auto_transcribe: bool,
+}
+
+fn default_folder_structure() -> String {
+    "by_date".to_string()
+}
+
+fn default_custom_prefix() -> String {
+    "PlaudRecordings".to_string()
+}
+
+fn default_filename_style() -> String {
+    "clean".to_string()
+}
+
+fn default_create_info_txt() -> bool {
+    true
+}
+
+fn default_download_transcript() -> bool {
+    true
 }
 
 fn default_auto_sync_minutes() -> u32 {
@@ -53,11 +85,11 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             download_dir: default_download_dir(),
-            folder_structure: "by_date".to_string(),
-            custom_prefix: "PlaudRecordings".to_string(),
-            filename_style: "clean".to_string(),
-            create_info_txt: true,
-            download_transcript: true,
+            folder_structure: default_folder_structure(),
+            custom_prefix: default_custom_prefix(),
+            filename_style: default_filename_style(),
+            create_info_txt: default_create_info_txt(),
+            download_transcript: default_download_transcript(),
             auto_sync: false,
             auto_sync_minutes: default_auto_sync_minutes(),
             theme: default_theme(),
@@ -104,15 +136,33 @@ impl Storage {
 
     fn load(&self) -> StoredConfig {
         match fs::read_to_string(&self.config_path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|e| {
+                // A parse failure here used to silently reset credentials, the
+                // token, and settings all at once with no trace of why. Log it
+                // so a corrupt config is diagnosable instead of looking like
+                // settings randomly reset themselves.
+                crate::login_log::error(&format!(
+                    "config.json failed to parse ({e}) — resetting to defaults. \
+                     Raw file preserved at config.json for inspection."
+                ));
+                StoredConfig::default()
+            }),
             Err(_) => StoredConfig::default(),
         }
     }
 
+    /// Write via a temp file + rename rather than a direct `fs::write`, so a
+    /// crash or forced-quit mid-write can never leave `config.json` truncated
+    /// or half-written. `load()` previously treated any parse failure (which a
+    /// truncated file guarantees) as "nothing is stored," wiping credentials,
+    /// the token, and settings together — this is what made settings appear to
+    /// reset to null after an unrelated crash forced a re-login.
     fn save(&self, config: &StoredConfig) -> Result<(), std::io::Error> {
         let raw = serde_json::to_string_pretty(config)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-        fs::write(&self.config_path, raw)
+        let tmp_path = self.config_path.with_extension("json.tmp");
+        fs::write(&tmp_path, raw)?;
+        fs::rename(&tmp_path, &self.config_path)
     }
 
     pub fn get_credentials(&self) -> Option<PlaudCredentials> {
@@ -256,4 +306,63 @@ fn default_download_dir() -> String {
         .or_else(dirs::home_dir)
         .map(|p| p.join("PlaudRecordings").to_string_lossy().to_string())
         .unwrap_or_else(|| "PlaudRecordings".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_settings_deserializes_when_fields_are_missing() {
+        // Simulates a settings blob from an older/newer app version, or one
+        // otherwise missing fields. Before the `#[serde(default = ...)]`
+        // annotations, this would fail to parse and take the whole
+        // `StoredConfig` (credentials + token included) down with it.
+        let partial = serde_json::json!({ "autoSync": true });
+        let settings: AppSettings = serde_json::from_value(partial).expect("should not fail");
+        assert!(settings.auto_sync);
+        assert_eq!(settings.folder_structure, "by_date");
+        assert_eq!(settings.custom_prefix, "PlaudRecordings");
+        assert!(settings.create_info_txt);
+    }
+
+    fn temp_storage(name: &str) -> Storage {
+        let dir = std::env::temp_dir().join(format!("plaud-sync-storage-test-{name}"));
+        let _ = fs::remove_dir_all(&dir);
+        Storage::new(dir).unwrap()
+    }
+
+    #[test]
+    fn save_settings_survives_a_config_missing_newer_fields() {
+        let storage = temp_storage("legacy-settings");
+        // Write a config.json as an older build would have, missing fields
+        // this version added later.
+        fs::write(
+            &storage.config_path,
+            serde_json::json!({ "settings": { "autoSync": true } }).to_string(),
+        )
+        .unwrap();
+
+        let settings = storage.get_settings();
+        assert!(settings.auto_sync);
+        assert_eq!(settings.theme, "system");
+
+        let mut updated = settings;
+        updated.theme = "dark".to_string();
+        storage.save_settings(&updated).unwrap();
+        assert_eq!(storage.get_settings().theme, "dark");
+
+        let _ = fs::remove_dir_all(storage.config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn save_leaves_no_partial_file_on_disk() {
+        let storage = temp_storage("atomic-write");
+        storage.save_settings(&AppSettings::default()).unwrap();
+
+        assert!(storage.config_path.exists());
+        assert!(!storage.config_path.with_extension("json.tmp").exists());
+
+        let _ = fs::remove_dir_all(storage.config_path.parent().unwrap());
+    }
 }
